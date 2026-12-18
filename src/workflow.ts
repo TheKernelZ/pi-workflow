@@ -41,7 +41,7 @@ export class Workflows {
       await store.h.root(bg);
       const initial: State = {
         id, workflow: name, version: workflow.version, goal, model: this.options.model,
-        status: 'running', groups: [], steps: [], turns: []
+        status: 'running', groups: [], steps: [], turns: [], decisions: []
       };
       await store.h.commit(async tx => { (await tx.doc(journal)).run = initial; }, bg);
       return this.launch(store, workflow, initial);

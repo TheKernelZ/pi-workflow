@@ -13,10 +13,23 @@ export const sequence: Workflow = {
   }
 };
 
+export const retry: Workflow = {
+  name: 'retry', version: 1,
+  async run(ctx) {
+    await ctx.run({
+      id: 'one', agent, prompt: 'complete', verify: s => s === 'ok',
+      recovery: { maxRetries: 1, analysis: agent, coordinator: agent }
+    });
+  }
+};
+
 if (import.meta.main) {
   const directory = process.argv[2];
-  const script = scripted(reply('one'), () => process.exit(73));
-  const run = await new Workflows({ ...script, directory, workflows: [sequence] }).start('pair', 'do A');
+  const flow = process.argv[3] === 'retry' ? retry : sequence;
+  const crash = () => process.exit(73);
+  const script = flow === sequence ? scripted(reply('one'), crash)
+    : scripted(reply('bad'), reply('draft'), reply('{"action":"retry"}'), crash);
+  const run = await new Workflows({ ...script, directory, workflows: [flow] }).start(flow.name, 'do A');
   writeFileSync(join(directory, 'id'), run.id);
   await run.done;
 }

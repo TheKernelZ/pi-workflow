@@ -4,6 +4,22 @@ import type { ConversationId, TaskId, ToolRegistration } from '@earendil-works/p
 export type Model = { provider: string; modelId: string };
 export type Agent = { name: string; instructions: string; model?: Model; tools?: readonly string[] };
 export type View = { goal?: boolean; results?: 'all' | readonly string[] };
+export type Evidence = { reference: string; text: string };
+export type Recovery = {
+  analysis: Agent;
+  coordinator: Agent;
+  maxRetries: number;
+  timeoutMs?: number;
+  evidence?: (input: { runId: string; step: string; attempt: number }) => Evidence | undefined;
+};
+export type Decision = {
+  step: string;
+  attempt: number;
+  action: 'resume' | 'retry' | 'skip' | 'accept' | 'block';
+  reason: string;
+  summary: string;
+  proof?: Evidence;
+};
 export type Task = {
   id: string;
   agent: Agent;
@@ -11,12 +27,16 @@ export type Task = {
   needs?: readonly string[];
   view?: View;
   allow?: readonly string[];
+  timeoutMs?: number;
+  optional?: boolean;
+  effects?: 'read-only' | 'unknown';
+  recovery?: Recovery;
   verify: (text: string) => boolean;
 };
 
 export type Result = {
   id: string;
-  status: 'verified' | 'blocked';
+  status: 'verified' | 'blocked' | 'skipped';
   text: string;
   reason?: string;
 };
@@ -37,6 +57,7 @@ export type Turn = {
   key: string;
   conversation: ConversationId;
   task: TaskId<Reply>;
+  deadline: number;
 };
 export type State = {
   id: string;
@@ -48,6 +69,7 @@ export type State = {
   groups: string[];
   steps: Result[];
   turns: Turn[];
+  decisions: Decision[];
   reason?: string;
 };
 export type Options = {

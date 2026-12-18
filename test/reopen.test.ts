@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { Workflows } from '../src/index.ts';
-import { sequence } from './crash.ts';
+import { retry, sequence } from './crash.ts';
 import { scripted, temp, reply } from './support.ts';
 
 test('crash while generating B: no replay of A or duplicate user input, status is passive', async t => {
@@ -62,6 +62,21 @@ test('pause releases the database even if workflow code outside an agent is awai
   } finally {
     gate.resolve();
   }
+});
+
+test('a restart during the last retry does not renew the budget or repeat recovery', async t => {
+  const directory = temp(t);
+  const child = spawnSync(process.execPath, [fileURLToPath(new URL('crash.ts', import.meta.url)), directory, 'retry'],
+    { timeout: 10000, encoding: 'utf8' });
+  assert.equal(child.status, 73, child.stderr);
+  const id = readFileSync(join(directory, 'id'), 'utf8');
+  const script = scripted(reply('bad again'));
+  const engine = new Workflows({ ...script, directory, workflows: [retry] });
+  const state = await (await engine.resume(id)).done;
+  assert.equal(state.status, 'blocked');
+  assert.equal(state.decisions.length, 1);
+  assert.equal(state.turns.length, 4);
+  assert.equal(script.faux.state.callCount, 1);
 });
 
 test('single-writer lock, pause and resume through a new engine', { timeout: 6000 }, async t => {

@@ -2,7 +2,7 @@ import { BACKGROUND_CONTEXT as bg } from '@earendil-works/chord/context';
 import type { Models } from '@earendil-works/pi-ai';
 import {
   AssistantEntry, configure, createRegistry, defineDoc, defineExtension, defineTask, Harness,
-  ROOT_CONVERSATION_ID, type ConversationId, type ToolRegistration
+  LiveDoc, ROOT_CONVERSATION_ID, type ConversationId, type ToolRegistration
 } from '@earendil-works/pi-durable';
 import { openNodeSqliteStorage } from '@earendil-works/pi-durable/storage/sqlite/node';
 import type { Agent, Reply, State } from './types.ts';
@@ -11,32 +11,48 @@ export const journal = defineDoc<{ run?: State }>({
   kind: 'workflow.run', version: 1, scope: 'session', initial: () => ({})
 });
 
-type Delivery = { conversation: ConversationId; prompt: string };
-const deliver = defineTask<Delivery, { phase: 'send' }, Reply>({
+type Delivery = { conversation: ConversationId; prompt: string; deadline: number };
+type Checkpoint = { phase: 'send' } | { phase: 'expire'; partial: string };
+
+function finish(result: Reply) {
+  return { status: 'terminal', outcome: { status: 'completed', result } } as const;
+}
+
+const deliver = defineTask<Delivery, Checkpoint, Reply>({
   name: 'workflow.turn',
   version: 1,
   initial: () => ({ phase: 'send' }),
   phases: {
     async send(task, runtime, context) {
-      const child = await runtime.conversation(task.input.conversation, context);
-      if (!child) throw new Error('Missing agent conversation');
-      const submission = await child.submit({
-        type: 'input', content: task.input.prompt, requestId: 'turn:' + task.id
-      }, context);
-      const receipt = await submission.wait(context);
+      const { conversation, prompt, deadline } = task.input;
+      const requestId = 'turn:' + task.id;
+      if (runtime.now() < deadline) {
+        const child = await runtime.conversation(conversation, context);
+        if (!child) throw new Error('Missing agent conversation');
+        const submission = await child.submit({ type: 'input', content: prompt, requestId }, context);
+        await Promise.race([submission.wait(context), runtime.sleep(deadline, context)]);
+      }
       await runtime.commit(async tx => {
-        let result: Reply;
-        if (receipt.status === 'done' && receipt.type === 'input') {
+        const receipt = await tx.submissionByRequest(conversation, requestId);
+        if (receipt?.status === 'done' && receipt.type === 'input') {
           const message = (await tx.entry(AssistantEntry, receipt.answer))?.model?.[0];
           const content = message?.content ?? [];
           const text = typeof content === 'string' ? content :
             content.flatMap(block => block.type === 'text' ? [block.text] : []).join('');
-          result = text.trim() ? { text } : { text: '', error: 'empty answer' };
-        } else {
-          result = { text: '', error: receipt.reason ?? 'unanswered' };
+          return finish(text.trim() ? { text } : { text: '', error: 'empty answer' });
         }
-        return { status: 'terminal', outcome: { status: 'completed', result } };
+        if (receipt?.status === 'unanswered') return finish({ text: '', error: receipt.reason });
+        const live = await tx.doc(LiveDoc, conversation);
+        const partial = live.generation?.message?.content
+          .flatMap(block => block.type === 'text' ? [block.text] : []).join('').slice(-2000) ?? '';
+        return { status: 'running', checkpoint: { phase: 'expire', partial } };
       }, context);
+    },
+    async expire(task, runtime, context) {
+      const child = await runtime.conversation(task.input.conversation, context);
+      if (!child) throw new Error('Missing agent conversation');
+      await child.abort(context);
+      await runtime.commit(() => finish({ text: task.state.checkpoint.partial, error: 'timeout' }), context);
     }
   },
   abort: (_, runtime, context) =>
@@ -60,24 +76,38 @@ export async function snapshot(h: Harness): Promise<State> {
   return structuredClone(run);
 }
 
-export async function invoke(h: Harness, key: string, agent: Agent, prompt: string,
-  tools: readonly ToolRegistration[] = []): Promise<Reply> {
-  const taskId = await h.commit(async tx => {
+type Invocation = {
+  key: string;
+  agent: Agent;
+  prompt: string;
+  tools?: readonly ToolRegistration[];
+  timeoutMs: number;
+  resume?: ConversationId;
+};
+
+/** Commit the conversation, task and lookup key together. waitForTask enables durable scheduling. */
+export async function invoke(h: Harness, input: Invocation) {
+  const { key, agent, prompt, tools = [], timeoutMs, resume } = input;
+  const turn = await h.commit(async tx => {
     const run = (await tx.doc(journal)).run!;
     if (run.status !== 'running') throw new Error('Not running');
     const existing = run.turns.find(turn => turn.key === key);
-    if (existing) return existing.task;
-    const child = await tx.createConversation({ ownership: { kind: 'ownerless' } });
-    await configure(tx, child.id, {
-      instructions: agent.instructions, model: agent.model ?? { ...run.model }, tools
-    });
-    const task = await tx.createTask(deliver, { conversation: child.id, prompt }, {
+    if (existing) return { ...existing };
+    const conversation = resume ?? (await tx.createConversation({ ownership: { kind: 'ownerless' } })).id;
+    if (resume === undefined) {
+      await configure(tx, conversation, {
+        instructions: agent.instructions, model: agent.model ?? { ...run.model }, tools
+      });
+    }
+    const deadline = Date.now() + timeoutMs;
+    const task = await tx.createTask(deliver, { conversation, prompt, deadline }, {
       ownership: { kind: 'conversation' }, background: true, conversationId: ROOT_CONVERSATION_ID
     });
-    run.turns.push({ key, task, conversation: child.id });
-    return task;
+    const record = { key, task, conversation, deadline };
+    run.turns.push(record);
+    return record;
   }, bg);
-  const { outcome } = (await h.waitForTask(taskId, bg)).state;
-  if (outcome.status === 'completed') return outcome.result;
-  return { text: '', error: outcome.status };
+  const { outcome } = (await h.waitForTask(turn.task, bg)).state;
+  if (outcome.status !== 'completed') throw new Error('Durable turn ' + key + ': ' + outcome.status);
+  return { ...outcome.result, conversation: turn.conversation };
 }

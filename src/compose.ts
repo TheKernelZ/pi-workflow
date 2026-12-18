@@ -1,10 +1,12 @@
 import { createHash } from 'node:crypto';
 import { BACKGROUND_CONTEXT as bg } from '@earendil-works/chord/context';
 import type { Harness, ToolRegistration } from '@earendil-works/pi-durable';
-import { invoke, journal, snapshot } from './runtime.ts';
+import { journal, snapshot } from './runtime.ts';
+import { runTask, validateBudget } from './recovery.ts';
 import type { Result, State, Task, Workflow } from './types.ts';
 
 function prepare(task: Task, goal: string, prior: Map<string, Result>, available: readonly ToolRegistration[]) {
+  validateBudget(task);
   const tools = (task.agent.tools ?? []).map(name => {
     const found = available.find(t => t.name === name);
     if (!found || !task.allow?.includes(name)) throw new Error('Tool denied: ' + name);
@@ -29,13 +31,7 @@ async function perform(h: Harness, prepared: ReturnType<typeof prepare>, prior: 
   const { id } = task;
   const failed = task.needs?.find(key => prior.get(key)?.status !== 'verified');
   if (failed !== undefined) return { id, status: 'blocked', text: '', reason: 'Unverified dependency: ' + failed };
-  const { text, error } = await invoke(h, id, task.agent, prompt, tools);
-  try {
-    if (!error && task.verify(text) === true) return { id, status: 'verified', text };
-  } catch {
-    return { id, status: 'blocked', text, reason: 'Verifier threw' };
-  }
-  return { id, status: 'blocked', text, reason: error || 'verification failed' };
+  return runTask(h, task, prompt, tools, prior);
 }
 
 export async function execute(h: Harness, workflow: Workflow, initial: State,
@@ -90,7 +86,7 @@ export async function execute(h: Harness, workflow: Workflow, initial: State,
   await h.commit(async tx => {
     const run = (await tx.doc(journal)).run!;
     if (run.status !== 'running') return;
-    run.status = run.steps.length && run.steps.every(s => s.status === 'verified') ? 'completed' : 'blocked';
+    run.status = run.steps.length && run.steps.every(s => s.status !== 'blocked') ? 'completed' : 'blocked';
   }, bg);
   return snapshot(h);
 }
