@@ -55,6 +55,8 @@ export type Workflow = {
 export type Reply = { text: string; error?: string };
 export type Turn = {
   key: string;
+  agent: string;
+  model: Model;
   conversation: ConversationId;
   task: TaskId<Reply>;
   deadline: number;
@@ -70,7 +72,7 @@ export type State = {
   steps: Result[];
   turns: Turn[];
   decisions: Decision[];
-  reason?: string;
+  pausedAt?: number;
 };
 export type Options = {
   directory: string;

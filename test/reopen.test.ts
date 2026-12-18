@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { Workflows } from '../src/index.ts';
-import { retry, sequence } from './crash.ts';
+import { answered, retry, sequence } from './crash.ts';
 import { scripted, temp, reply } from './support.ts';
 
 test('crash while generating B: no replay of A or duplicate user input, status is passive', async t => {
@@ -64,6 +64,21 @@ test('pause releases the database even if workflow code outside an agent is awai
   }
 });
 
+test('an answer committed before a verifier crash is recovered without any provider call', async t => {
+  const directory = temp(t);
+  const child = spawnSync(process.execPath, [fileURLToPath(new URL('crash.ts', import.meta.url)), directory, 'answered'],
+    { timeout: 10000, encoding: 'utf8' });
+  assert.equal(child.status, 73, child.stderr);
+  const id = readFileSync(join(directory, 'id'), 'utf8');
+  const script = scripted();
+  const engine = new Workflows({ ...script, directory, workflows: [answered] });
+  assert.deepEqual((await engine.status(id)).steps, []);
+  const result = await (await engine.resume(id)).done;
+  assert.equal(result.status, 'completed');
+  assert.equal(result.steps[0].text, 'sealed');
+  assert.equal(script.faux.state.callCount, 0);
+});
+
 test('a restart during the last retry does not renew the budget or repeat recovery', async t => {
   const directory = temp(t);
   const child = spawnSync(process.execPath, [fileURLToPath(new URL('crash.ts', import.meta.url)), directory, 'retry'],
@@ -98,7 +113,10 @@ test('single-writer lock, pause and resume through a new engine', { timeout: 600
     await engine.pause(run.id);
   }
   assert.equal((await run.done).status, 'paused');
+  const later = Date.now() + 86_400_000;
+  t.mock.method(Date, 'now', () => later);
   const resumed = await (await second.resume(run.id)).done;
+  assert.ok(resumed.turns[1].deadline > later, 'the day spent paused must not consume the deadline');
   assert.equal(resumed.status, 'completed', JSON.stringify(resumed));
   assert.equal(resumed.steps.length, 2);
 });

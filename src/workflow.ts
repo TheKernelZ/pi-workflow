@@ -35,12 +35,14 @@ export class Workflows {
 
   async start(name: string, goal: string): Promise<Run> {
     const workflow = this.find(name);
+    const { provider, modelId } = this.options.model;
+    if (!this.options.models.getModel(provider, modelId)) throw new Error('Model unavailable: ' + modelId);
     const id = randomUUID();
     const store = await acquire(this.options, id, true);
     try {
       await store.h.root(bg);
       const initial: State = {
-        id, workflow: name, version: workflow.version, goal, model: this.options.model,
+        id, workflow: name, version: workflow.version, goal, model: { provider, modelId },
         status: 'running', groups: [], steps: [], turns: [], decisions: []
       };
       await store.h.commit(async tx => { (await tx.doc(journal)).run = initial; }, bg);
@@ -62,7 +64,19 @@ export class Workflows {
       if (state.status === 'completed' || state.status === 'blocked') {
         return { id, done: Promise.resolve(state) };
       }
-      await store.h.commit(async tx => { (await tx.doc(journal)).run!.status = 'running'; }, bg);
+      await store.h.commit(async tx => {
+        const run = (await tx.doc(journal)).run!;
+        const pausedFor = run.pausedAt === undefined ? 0 : Math.max(0, Date.now() - run.pausedAt);
+        for (const turn of run.turns) {
+          if ((await tx.task(turn.task))?.state.status === 'terminal') continue;
+          if (!this.options.models.getModel(turn.model.provider, turn.model.modelId)) {
+            throw new Error('Model unavailable: ' + turn.model.modelId);
+          }
+          turn.deadline += pausedFor;
+        }
+        delete run.pausedAt;
+        run.status = 'running';
+      }, bg);
       const run = this.launch(store, flow, state);
       running = true;
       return run;
@@ -116,7 +130,10 @@ export class Workflows {
 async function park(h: Harness) {
   await h.commit(async tx => {
     const run = (await tx.doc(journal)).run!;
-    if (run.status === 'running') run.status = 'paused';
+    if (run.status === 'running') {
+      run.status = 'paused';
+      run.pausedAt = Date.now();
+    }
   }, bg);
   return snapshot(h);
 }

@@ -86,7 +86,8 @@ export async function execute(h: Harness, workflow: Workflow, initial: State,
   await h.commit(async tx => {
     const run = (await tx.doc(journal)).run!;
     if (run.status !== 'running') return;
-    run.status = run.steps.length && run.steps.every(s => s.status !== 'blocked') ? 'completed' : 'blocked';
+    const passed = seen.size > 0 && run.steps.length === seen.size && run.steps.every(s => s.status !== 'blocked');
+    run.status = passed ? 'completed' : 'blocked';
   }, bg);
   return snapshot(h);
 }

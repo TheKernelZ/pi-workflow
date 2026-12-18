@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict';
 import test, { type TestContext } from 'node:test';
-import type { FauxResponseStep } from '@earendil-works/pi-ai/providers/faux';
+import { createModels } from '@earendil-works/pi-ai/models';
+import { fauxProvider, type FauxResponseStep } from '@earendil-works/pi-ai/providers/faux';
 import { Workflows, type Recovery, type Task, type Workflow } from '../src/index.ts';
-import { agent, reply, scripted, temp } from './support.ts';
+import { agent, model, reply, scripted, temp } from './support.ts';
 
 const policy: Recovery = {
   analysis: { name: 'one', instructions: 'Summarize failures.' },
@@ -45,6 +46,36 @@ test('deadline hands off only the failed attempt; resume reuses the conversation
   assert.equal(state.turns[0].conversation, state.turns[3].conversation);
   assert.notEqual(state.turns[0].task, state.turns[3].task);
   assert.deepEqual(state.decisions.map(d => d.action), ['resume']);
+});
+
+test('timeout captures committed partial text, not a fabricated answer', async t => {
+  const models = createModels();
+  const fake = fauxProvider({ tokensPerSecond: 60, tokenSize: { min: 1, max: 1 } });
+  let handoff = '';
+  fake.setResponses([
+    reply('DRAFT' + 'z'.repeat(300)),
+    ctx => { handoff = JSON.stringify(ctx); return reply('partial'); },
+    action('block')
+  ]);
+  models.setProvider(fake.provider);
+  const flow: Workflow = {
+    name: 'partial', version: 1,
+    async run(ctx) { await ctx.run({ ...job, timeoutMs: 450 }); }
+  };
+  const engine = new Workflows({ models, model, directory: temp(t), workflows: [flow] });
+  const state = await (await engine.start('partial', 'test')).done;
+  assert.equal(state.status, 'blocked');
+  assert.match(handoff, /DRAFT/);
+  assert.doesNotMatch(handoff, /z{200}/);
+});
+
+test('provider failures are distinct from timeouts and do not forward raw error details', async t => {
+  let input = '';
+  const state = await run(t, job, reply('', { stopReason: 'error', errorMessage: 'private-diagnostic-42' }),
+    ctx => { input = JSON.stringify(ctx); return reply('No response'); }, action('retry'), reply('valid'));
+  assert.equal(state.status, 'completed');
+  assert.doesNotMatch(input, /private-diagnostic-42|timeout/);
+  assert.match(input, /error/);
 });
 
 test('retry uses a fresh conversation and remains bounded', async t => {

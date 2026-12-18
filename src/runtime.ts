@@ -11,7 +11,7 @@ export const journal = defineDoc<{ run?: State }>({
   kind: 'workflow.run', version: 1, scope: 'session', initial: () => ({})
 });
 
-type Delivery = { conversation: ConversationId; prompt: string; deadline: number };
+type Delivery = { conversation: ConversationId; prompt: string };
 type Checkpoint = { phase: 'send' } | { phase: 'expire'; partial: string };
 
 function finish(result: Reply) {
@@ -24,7 +24,11 @@ const deliver = defineTask<Delivery, Checkpoint, Reply>({
   initial: () => ({ phase: 'send' }),
   phases: {
     async send(task, runtime, context) {
-      const { conversation, prompt, deadline } = task.input;
+      const { conversation, prompt } = task.input;
+      const state = await runtime.snapshot(journal, context);
+      const turn = state?.run?.turns.find(t => t.task === task.id);
+      if (!turn) throw new Error('Missing durable turn');
+      const { deadline } = turn;
       const requestId = 'turn:' + task.id;
       if (runtime.now() < deadline) {
         const child = await runtime.conversation(conversation, context);
@@ -94,16 +98,16 @@ export async function invoke(h: Harness, input: Invocation) {
     const existing = run.turns.find(turn => turn.key === key);
     if (existing) return { ...existing };
     const conversation = resume ?? (await tx.createConversation({ ownership: { kind: 'ownerless' } })).id;
+    const { provider, modelId } = agent.model ?? run.model;
+    const model = { provider, modelId };
     if (resume === undefined) {
-      await configure(tx, conversation, {
-        instructions: agent.instructions, model: agent.model ?? { ...run.model }, tools
-      });
+      await configure(tx, conversation, { instructions: agent.instructions, model, tools });
     }
     const deadline = Date.now() + timeoutMs;
-    const task = await tx.createTask(deliver, { conversation, prompt, deadline }, {
+    const task = await tx.createTask(deliver, { conversation, prompt }, {
       ownership: { kind: 'conversation' }, background: true, conversationId: ROOT_CONVERSATION_ID
     });
-    const record = { key, task, conversation, deadline };
+    const record = { key, agent: agent.name, model, task, conversation, deadline };
     run.turns.push(record);
     return record;
   }, bg);

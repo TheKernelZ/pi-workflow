@@ -84,4 +84,34 @@ test('invoking a tool requires all three grants: registry, role and step', async
   const result = await (await engine.start('tools', 'permit')).done;
   assert.equal(result.status, 'completed');
   assert.equal(calls, 1);
+  const forged = scripted(reply(fauxToolCall('lookup', {}), { stopReason: 'toolUse' }), reply('ok'));
+  const noGrant: Workflow = {
+    name: 'denied', version: 1,
+    async run(ctx) { await ctx.run({ ...step('none'), allow: ['lookup'] }); }
+  };
+  const anonymous = new Workflows({
+    ...forged, directory: temp(t), workflows: [noGrant], readOnlyTools: [lookup]
+  });
+  await (await anonymous.start('denied', 'test')).done;
+  assert.equal(calls, 1, 'a forged request must not execute a tool absent from the role');
+});
+
+test('duplicate keys, empty groups and hidden dependencies cannot silently succeed', async t => {
+  const flows: Workflow[] = [
+    {
+      name: 'duplicate', version: 1,
+      async run(ctx) { await ctx.parallel([step('a'), step('a')]); }
+    },
+    { name: 'empty', version: 1, async run(ctx) { await ctx.parallel([]); } },
+    {
+      name: 'missing', version: 1,
+      async run(ctx) { await ctx.run({ ...step('a'), needs: ['does_not_exist'] }); }
+    }
+  ];
+  const script = scripted();
+  const engine = new Workflows({ ...script, directory: temp(t), workflows: flows });
+  await assert.rejects((await engine.start('duplicate', 'x')).done, /duplicate/);
+  await assert.rejects((await engine.start('empty', 'x')).done, /tasks per group/);
+  assert.equal((await (await engine.start('missing', 'x')).done).status, 'blocked');
+  assert.equal(script.faux.state.callCount, 0);
 });

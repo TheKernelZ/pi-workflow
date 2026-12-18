@@ -23,12 +23,26 @@ export const retry: Workflow = {
   }
 };
 
+export const answered: Workflow = {
+  name: 'answered', version: 1,
+  async run(ctx) {
+    await ctx.run({
+      id: 'ready', agent, prompt: ctx.goal,
+      verify(text) {
+        if (import.meta.main) process.exit(73);
+        return text === 'sealed';
+      }
+    });
+  }
+};
+
 if (import.meta.main) {
   const directory = process.argv[2];
-  const flow = process.argv[3] === 'retry' ? retry : sequence;
+  const flow = [sequence, retry, answered].find(f => f.name === process.argv[3]) ?? sequence;
   const crash = () => process.exit(73);
-  const script = flow === sequence ? scripted(reply('one'), crash)
-    : scripted(reply('bad'), reply('draft'), reply('{"action":"retry"}'), crash);
+  const script = flow === answered ? scripted(reply('sealed')) :
+    flow === sequence ? scripted(reply('one'), crash) :
+    scripted(reply('bad'), reply('draft'), reply('{"action":"retry"}'), crash);
   const run = await new Workflows({ ...script, directory, workflows: [flow] }).start(flow.name, 'do A');
   writeFileSync(join(directory, 'id'), run.id);
   await run.done;
