@@ -39,7 +39,7 @@ export type State = {
   version: number;
   model: Model;
   goal: string;
-  status: 'running' | 'completed' | 'blocked';
+  status: 'running' | 'interrupted' | 'paused' | 'completed' | 'blocked';
   steps: Result[];
   turns: Turn[];
   reason?: string;

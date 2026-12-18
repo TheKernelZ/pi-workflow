@@ -63,6 +63,7 @@ export async function snapshot(h: Harness): Promise<State> {
 export async function invoke(h: Harness, key: string, agent: Agent, prompt: string): Promise<Reply> {
   const taskId = await h.commit(async tx => {
     const run = (await tx.doc(journal)).run!;
+    if (run.status !== 'running') throw new Error('Not running');
     const existing = run.turns.find(turn => turn.key === key);
     if (existing) return existing.task;
     const child = await tx.createConversation({ ownership: { kind: 'ownerless' } });
