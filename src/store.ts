@@ -33,7 +33,7 @@ export async function acquire(options: Options, id: string, create = false) {
     throw new Error('Workflow in use: ' + id, { cause: error });
   }
   try {
-    const h = await open(file, options.models);
+    const h = await open(file, options.models, options.readOnlyTools);
     return {
       h,
       async release() {

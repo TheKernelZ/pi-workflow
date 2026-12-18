@@ -1,12 +1,16 @@
 import type { Models } from '@earendil-works/pi-ai';
-import type { ConversationId, TaskId } from '@earendil-works/pi-durable';
+import type { ConversationId, TaskId, ToolRegistration } from '@earendil-works/pi-durable';
 
 export type Model = { provider: string; modelId: string };
-export type Agent = { name: string; instructions: string; model?: Model };
+export type Agent = { name: string; instructions: string; model?: Model; tools?: readonly string[] };
+export type View = { goal?: boolean; results?: 'all' | readonly string[] };
 export type Task = {
   id: string;
   agent: Agent;
   prompt: string;
+  needs?: readonly string[];
+  view?: View;
+  allow?: readonly string[];
   verify: (text: string) => boolean;
 };
 
@@ -20,6 +24,7 @@ export type Result = {
 export type Context = {
   readonly goal: string;
   run(task: Task): Promise<Result>;
+  parallel(tasks: readonly Task[]): Promise<Result[]>;
 };
 export type Workflow = {
   name: string;
@@ -40,6 +45,7 @@ export type State = {
   model: Model;
   goal: string;
   status: 'running' | 'interrupted' | 'paused' | 'completed' | 'blocked';
+  groups: string[];
   steps: Result[];
   turns: Turn[];
   reason?: string;
@@ -49,5 +55,6 @@ export type Options = {
   model: Model;
   models: Models;
   workflows: readonly Workflow[];
+  readOnlyTools?: readonly ToolRegistration[];
 };
 export type Run = { id: string; done: Promise<State> };

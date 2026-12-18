@@ -2,7 +2,7 @@ import { BACKGROUND_CONTEXT as bg } from '@earendil-works/chord/context';
 import type { Models } from '@earendil-works/pi-ai';
 import {
   AssistantEntry, configure, createRegistry, defineDoc, defineExtension, defineTask, Harness,
-  ROOT_CONVERSATION_ID, type ConversationId
+  ROOT_CONVERSATION_ID, type ConversationId, type ToolRegistration
 } from '@earendil-works/pi-durable';
 import { openNodeSqliteStorage } from '@earendil-works/pi-durable/storage/sqlite/node';
 import type { Agent, Reply, State } from './types.ts';
@@ -43,9 +43,9 @@ const deliver = defineTask<Delivery, { phase: 'send' }, Reply>({
     runtime.commit(() => ({ status: 'terminal', outcome: { status: 'aborted' } }), context)
 });
 
-export async function open(file: string, models: Models) {
+export async function open(file: string, models: Models, tools: readonly ToolRegistration[] = []) {
   const registry = createRegistry();
-  registry.install(defineExtension({ name: 'workflow', tasks: [deliver] }));
+  registry.install(defineExtension({ name: 'workflow', tasks: [deliver], tools }));
   const storage = await openNodeSqliteStorage(file);
   return Harness.open(storage, {
     models, registry, settings: {
@@ -60,7 +60,8 @@ export async function snapshot(h: Harness): Promise<State> {
   return structuredClone(run);
 }
 
-export async function invoke(h: Harness, key: string, agent: Agent, prompt: string): Promise<Reply> {
+export async function invoke(h: Harness, key: string, agent: Agent, prompt: string,
+  tools: readonly ToolRegistration[] = []): Promise<Reply> {
   const taskId = await h.commit(async tx => {
     const run = (await tx.doc(journal)).run!;
     if (run.status !== 'running') throw new Error('Not running');
@@ -68,7 +69,7 @@ export async function invoke(h: Harness, key: string, agent: Agent, prompt: stri
     if (existing) return existing.task;
     const child = await tx.createConversation({ ownership: { kind: 'ownerless' } });
     await configure(tx, child.id, {
-      instructions: agent.instructions, model: agent.model ?? { ...run.model }, tools: []
+      instructions: agent.instructions, model: agent.model ?? { ...run.model }, tools
     });
     const task = await tx.createTask(deliver, { conversation: child.id, prompt }, {
       ownership: { kind: 'conversation' }, background: true, conversationId: ROOT_CONVERSATION_ID

@@ -2,8 +2,9 @@ import { randomUUID } from 'node:crypto';
 import { BACKGROUND_CONTEXT as bg } from '@earendil-works/chord/context';
 import type { Harness } from '@earendil-works/pi-durable';
 import { acquire, list, type Store } from './store.ts';
-import { invoke, journal, snapshot } from './runtime.ts';
-import type { Options, Run, Workflow, Result, State } from './types.ts';
+import { journal, snapshot } from './runtime.ts';
+import { execute } from './compose.ts';
+import type { Options, Run, Workflow, State } from './types.ts';
 
 type Live = { store: Store; done: Promise<State>; pause: () => void };
 
@@ -13,6 +14,8 @@ export class Workflows {
 
   constructor(options: Options) {
     this.options = options;
+    const tools = options.readOnlyTools ?? [];
+    if (new Set(tools.map(tool => tool.name)).size !== tools.length) throw new Error('Duplicate tool');
     const names = new Set<string>();
     for (const flow of options.workflows) {
       if (names.has(flow.name) || !Number.isSafeInteger(flow.version) || flow.version < 1) {
@@ -38,7 +41,7 @@ export class Workflows {
       await store.h.root(bg);
       const initial: State = {
         id, workflow: name, version: workflow.version, goal, model: this.options.model,
-        status: 'running', steps: [], turns: []
+        status: 'running', groups: [], steps: [], turns: []
       };
       await store.h.commit(async tx => { (await tx.doc(journal)).run = initial; }, bg);
       return this.launch(store, workflow, initial);
@@ -100,7 +103,7 @@ export class Workflows {
       parking ??= park(store.h);
       stop.resolve(parking);
     };
-    const done = Promise.race([stop.promise, execute(store.h, flow, state)])
+    const done = Promise.race([stop.promise, execute(store.h, flow, state, this.options.readOnlyTools)])
       .finally(async () => {
         this.active.delete(id);
         await store.release();
@@ -114,31 +117,6 @@ async function park(h: Harness) {
   await h.commit(async tx => {
     const run = (await tx.doc(journal)).run!;
     if (run.status === 'running') run.status = 'paused';
-  }, bg);
-  return snapshot(h);
-}
-
-async function execute(h: Harness, workflow: Workflow, initial: State): Promise<State> {
-  const used = new Set<string>();
-  await workflow.run({
-    goal: initial.goal,
-    async run(task) {
-      if (used.has(task.id)) throw new Error('Duplicate step: ' + task.id);
-      used.add(task.id);
-      const cached = initial.steps.find(s => s.id === task.id);
-      if (cached) return cached;
-      const { text, error } = await invoke(h, task.id, task.agent, task.prompt);
-      const result: Result = !error && task.verify(text) === true
-        ? { id: task.id, status: 'verified', text }
-        : { id: task.id, status: 'blocked', text, reason: error || 'verification failed' };
-      await h.commit(async tx => { (await tx.doc(journal)).run!.steps.push(result); }, bg);
-      return result;
-    }
-  });
-  await h.commit(async tx => {
-    const run = (await tx.doc(journal)).run!;
-    if (run.status !== 'running') return;
-    run.status = run.steps.length && run.steps.every(s => s.status === 'verified') ? 'completed' : 'blocked';
   }, bg);
   return snapshot(h);
 }

@@ -26,6 +26,10 @@ test('crash while generating B: no replay of A or duplicate user input, status i
   assert.equal(before.turns.length, 2);
   const drift = new Workflows({ ...script, directory, workflows: [{ ...sequence, version: 2 }] });
   await assert.rejects(drift.resume(id), /version/i);
+  const changed = new Workflows({ ...script, directory, workflows: [{
+    ...sequence, run: ctx => sequence.run({ ...ctx, goal: 'changed' })
+  }] });
+  await assert.rejects((await changed.resume(id)).done, /definition changed/);
   assert.equal(script.faux.state.callCount, 0);
   const result = await (await engine.resume(id)).done;
   assert.equal(result.status, 'completed', JSON.stringify(result));
