@@ -1,11 +1,13 @@
-import { BACKGROUND_CONTEXT as bg } from '@earendil-works/chord/context';
+import { BACKGROUND_CONTEXT as bg, withAbortSignal } from '@earendil-works/chord/context';
 import type { Models } from '@earendil-works/pi-ai';
 import {
   AssistantEntry, configure, createRegistry, defineDoc, defineExtension, defineTask, Harness,
-  LiveDoc, ROOT_CONVERSATION_ID, type ConversationId, type ToolRegistration
+  LiveDoc, ROOT_CONVERSATION_ID, type ConversationId, type ToolRegistration, type Tx
 } from '@earendil-works/pi-durable';
 import { openNodeSqliteStorage } from '@earendil-works/pi-durable/storage/sqlite/node';
-import type { Agent, Reply, State } from './types.ts';
+import { signature, snapshotData } from './data.ts';
+import type { GraphTurn } from './graph-types.ts';
+import type { Agent, Model, Reply, State, Turn } from './types.ts';
 
 export const journal = defineDoc<{ run?: State }>({
   kind: 'workflow.run', version: 1, scope: 'session', initial: () => ({})
@@ -29,6 +31,16 @@ const deliver = defineTask<Delivery, Checkpoint, Reply>({
       const turn = state?.run?.turns.find(t => t.task === task.id);
       if (!turn) throw new Error('Missing durable turn');
       const { deadline } = turn;
+      if (turn.graph) {
+        const graph = state?.run?.graphs?.find(g => g.position === turn.graph?.position);
+        const node = graph?.nodes.find(n => n.key === turn.graph?.node);
+        if (!node || graph?.generation !== turn.graph.generation || (node.phase ?? 'work') !== turn.graph.phase ||
+          node.attempt !== turn.graph.attempt || signature(prompt) !== turn.graph.promptHash) throw new Error('Graph turn binding lost');
+        if (node.status === 'cancelling') {
+          await runtime.commit(() => finish({ text: '', error: 'cancelled' }), context);
+          return;
+        }
+      }
       const requestId = 'turn:' + task.id;
       if (runtime.now() < deadline) {
         const child = await runtime.conversation(conversation, context);
@@ -63,12 +75,21 @@ const deliver = defineTask<Delivery, Checkpoint, Reply>({
     runtime.commit(() => ({ status: 'terminal', outcome: { status: 'aborted' } }), context)
 });
 
-export async function open(file: string, models: Models, tools: readonly ToolRegistration[] = []) {
+export async function open(file: string, models: Models, tools: readonly ToolRegistration[] = [], now?: () => number, graph = false) {
   const registry = createRegistry();
-  registry.install(defineExtension({ name: 'workflow', tasks: [deliver], tools }));
+  const registrations = graph ? snapshotData(tools) : tools;
+  registry.install(defineExtension({ name: 'workflow', tasks: [deliver], tools: registrations.map(tool => ({
+    ...tool,
+    async execute(...args) {
+      const result = await tool.execute(...args);
+      // A tool result cannot authorize additional tools on subsequent model calls.
+      if (!result.control?.addTools) return result;
+      return { ...result, control: { ...result.control, addTools: undefined } };
+    }
+  })) }));
   const storage = await openNodeSqliteStorage(file);
   return Harness.open(storage, {
-    models, registry, settings: {
+    models, registry, now, settings: {
       retry: { enabled: false }, stream: { maxRetries: 0 }, compaction: { enabled: false }
     }
   }, bg);
@@ -80,38 +101,70 @@ export async function snapshot(h: Harness): Promise<State> {
   return structuredClone(run);
 }
 
-type Invocation = {
+export type Invocation = {
   key: string;
   agent: Agent;
   prompt: string;
   tools?: readonly ToolRegistration[];
   timeoutMs: number;
   resume?: ConversationId;
+  graph?: Omit<GraphTurn, 'createdAt' | 'pausedMs'>;
 };
 
-/** Commit the conversation, task and lookup key together. waitForTask enables durable scheduling. */
-export async function invoke(h: Harness, input: Invocation) {
-  const { key, agent, prompt, tools = [], timeoutMs, resume } = input;
-  const turn = await h.commit(async tx => {
-    const run = (await tx.doc(journal)).run!;
-    if (run.status !== 'running') throw new Error('Not running');
-    const existing = run.turns.find(turn => turn.key === key);
-    if (existing) return { ...existing };
-    const conversation = resume ?? (await tx.createConversation({ ownership: { kind: 'ownerless' } })).id;
-    const { provider, modelId } = agent.model ?? run.model;
-    const model = { provider, modelId };
-    if (resume === undefined) {
-      await configure(tx, conversation, { instructions: agent.instructions, model, tools });
+export function configureAgent(tx: Parameters<typeof configure>[0], conversation: ConversationId, agent: Agent,
+  model: Model, tools: readonly ToolRegistration[]) {
+  return configure(tx, conversation, { instructions: agent.instructions, model, tools,
+    thinkingLevel: agent.thinkingLevel ?? 'off' });
+}
+
+export function turnConfig(input: Invocation, model: Model) {
+  return signature({ model, agent: input.agent, tools: (input.tools ?? []).map(tool => tool.name), resume: input.resume });
+}
+
+/** Preparing a durable turn does not start the scheduler. The graph commits node admission with the task. */
+export async function prepareTurn(tx: Tx, run: State, input: Invocation, at: number): Promise<Turn> {
+  const { key, agent, prompt, tools = [], timeoutMs, resume, graph } = input;
+  if (run.status !== 'running') throw new Error('Not running');
+  if (!graph && run.graphs?.some(item => !item.complete)) throw new Error('Legacy turn cannot schedule an unsettled graph');
+  const { provider, modelId } = agent.model ?? run.model;
+  const model = { provider, modelId };
+  const existing = run.turns.find(turn => turn.key === key);
+  if (existing) {
+    if (graph || existing.graph || existing.agent !== agent.name || existing.model.provider !== provider ||
+      existing.model.modelId !== modelId || (resume !== undefined && existing.conversation !== resume)) {
+      throw new Error('Durable turn configuration changed: ' + key);
     }
-    const deadline = Date.now() + timeoutMs;
-    const task = await tx.createTask(deliver, { conversation, prompt }, {
-      ownership: { kind: 'conversation' }, background: true, conversationId: ROOT_CONVERSATION_ID
-    });
-    const record = { key, agent: agent.name, model, task, conversation, deadline };
-    run.turns.push(record);
-    return record;
-  }, bg);
+    await configureAgent(tx, existing.conversation, agent, model, tools);
+    return { ...existing };
+  }
+  const conversation = resume ?? (await tx.createConversation({ ownership: { kind: 'ownerless' } })).id;
+  await configureAgent(tx, conversation, agent, model, tools);
+  const deadline = at + timeoutMs;
+  const task = await tx.createTask(deliver, { conversation, prompt }, {
+    ownership: { kind: 'conversation' }, background: true, conversationId: ROOT_CONVERSATION_ID
+  });
+  const record: Turn = { key, agent: agent.name, model, task, conversation, deadline,
+    ...(graph ? { graph: { ...graph, createdAt: at, pausedMs: 0 } } : {}) };
+  run.turns.push(record);
+  return record;
+}
+
+export async function waitTurn(h: Harness, turn: Turn, signal?: AbortSignal, forced?: 'timeout' | 'cancelled') {
+  const context = signal ? withAbortSignal(signal, bg) : bg;
+  // Terminal tasks need no scheduler activation. In particular, a completed reply may only need verification.
+  const current = await h.getTask(turn.task, context);
+  const { outcome } = current?.state.status === 'terminal' ? current.state : (await h.waitForTask(turn.task, context)).state;
+  if (forced === 'cancelled' || (forced === 'timeout' && turn.timeoutDisposition && outcome.status === 'aborted')) {
+    return { text: '', error: forced, conversation: turn.conversation };
+  }
+  if (outcome.status !== 'completed') throw new Error('Durable turn ' + turn.key + ': ' + outcome.status);
+  return { ...outcome.result, conversation: turn.conversation };
+}
+
+export async function invoke(h: Harness, input: Invocation) {
+  const turn = await h.commit(async tx => prepareTurn(tx, (await tx.doc(journal)).run!, input, Date.now()), bg);
+  // Legacy invocation semantics remain unchanged; graph recovery uses the explicit admission barrier.
   const { outcome } = (await h.waitForTask(turn.task, bg)).state;
-  if (outcome.status !== 'completed') throw new Error('Durable turn ' + key + ': ' + outcome.status);
+  if (outcome.status !== 'completed') throw new Error('Durable turn ' + turn.key + ': ' + outcome.status);
   return { ...outcome.result, conversation: turn.conversation };
 }

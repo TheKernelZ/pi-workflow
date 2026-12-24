@@ -11,7 +11,7 @@ export const reply = fauxAssistantMessage;
 
 export function scripted(...responses: FauxResponseStep[]) {
   const models = createModels();
-  const faux = fauxProvider();
+  const faux = fauxProvider({ models: [{ id: 'faux-1' }, { id: 'faux-2' }] });
   faux.setResponses(responses);
   models.setProvider(faux.provider);
   return { models, model, faux };

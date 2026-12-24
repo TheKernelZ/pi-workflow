@@ -1,0 +1,23 @@
+# GT02 frozen local measurement contract
+
+Claim to test: the three local execution modes accept the same five faux provider outputs and identical journaled conclusion, with the predicted virtual dependency order. Real timings are descriptive, not a claim of speedup, a rollout gate or a service benchmark. No threshold relaxation or p95 is allowed for this run; collect medians/ranges and paired differences. Node, package-lock, faux prompts/outputs, delays, proof count, fresh run directory per process and host are the same across modes. No real endpoints, measurements against physical devices, profilers or data downloads. Capture load/core count and per-process CPU/RSS/disk bytes; the common imposed faux delays plus runtime startup and journal/observer I/O are possible limiters, not measured profile attribution.
+
+## Hand oracle (freeze before running)
+
+Jobs in declaration order: D01=100, D02=10, D03=40, D04=40, join=5, using milliseconds for real runs and abstract ticks for virtual runs. D03/D04 require D02 with acceptance; join requires D01 and both analyses. One faux invocation per job; verify `evidence:<exact job id>`. No recovery, no writes apart from the engine, no approvals, no tools or resources in the common control. Each result is backed by a verified stored turn. Graph budget total=agent=4 (action not used). Serial runs five `ctx.run` operations; old groups run two genuine `ctx.parallel` batches and one `ctx.run`. In real/virtual modes compare actual acceptance, not a scheduler simulation.
+
+| Mode | Enter oracle tick | End oracle tick | Virtual elapsed |
+|---|---|---|---|
+| serial | 0,100,110,150,190 | 100,110,150,190,195 | 195 |
+| group | 0,0,100,100,140 | 100,10,140,140,145 | 145 |
+| graph | 0,0,10,10,100 | 100,10,50,50,105 | 105 |
+| graph-limit1 | 0,100,110,150,190 | 100,110,150,190,195 | 195 |
+| graph with unrelated slow island | ordinary graph plus slow at 0 | join=105, slow=160; run ends at 160 | 160 |
+
+The virtual driver holds each real provider invocation, advances to the earliest **actual entered** job due after its duration, and waits for the corresponding durable accepted results and the oracle cohort's actual entries before advancing again. It does not dispatch or pre-mark any point as accepted. Compare actual entry/release annotations and durable completion at every frontier. A late receipt uses actual committed external output held from the engine (dependent must not advance before receipt acceptance). Shared write claim variants use the real coordinator and two actual action grants; hold A until the other is observed queued, no duplicate or concurrent physical work before release, ten independent runs.
+
+## Wall time
+
+Preheat each of the nine cells once, then one new worker and SQLite journal per cell in each of ten rounds. Rotate the nine-cell order through all offsets for rounds 1–9, reverse the initial order in round 10. Strictly serial: wait for prior exit and assert zero failures, exactly five calls, no retries, five verified values and a completed durable conclusion. Results from warmups and virtual tests are not wall samples. Report process launch-to-boot, latency from engine start through conclusion and result arrival/exit separately; monotonic provider entry, release, first successful verification, and durable graph event / legacy operation return for prerequisite ready-to-entry. Legacy group return carries the batch verification barrier separately from per-step verifiers. Record resource/approval waits as structurally absent in this read-only fixture and show graph/legacy eligibility and concurrency constraints. Node ready-to-enter values are observations, not thresholds.
+
+Observer none: no sample/read/delivery. Normal and slow: same benchmark-only 20ms polling cadence, safe live graph observation or legacy status projection, deduplicated verified-node sets, at most one read/delivery outstanding; normal delivers immediately, slow takes 60ms, neither is awaited by scheduler. Raw observation traces time read/start/delivery and per-node first visibility; after run completion drain and capture one terminal frame separately (do not include drain in engine latency). Polling cadence is intentionally a stress fixture, not the default Pi RPC watch. The legacy intrinsic acceptance-to-entry metric is an interval (verification callback, durable batch return); do not represent an absent per-node commit timestamp as exact. Worker resource report includes process CPU and peak RSS, host load/core count captured outside the timed engine interval, journal/sidecar bytes and OS write count observed independently of scheduler. Never compare incomplete runs or infer a reliable speed advantage without a limiter/noise analysis.

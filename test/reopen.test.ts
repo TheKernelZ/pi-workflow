@@ -2,9 +2,12 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { join } from 'node:path';
-import { readFileSync } from 'node:fs';
+import { readFileSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
+import { BACKGROUND_CONTEXT as bg } from '@earendil-works/chord/context';
 import { Workflows } from '../src/index.ts';
+import { journal } from '../src/runtime.ts';
+import { acquire } from '../src/store.ts';
 import { answered, retry, sequence } from './crash.ts';
 import { scripted, temp, reply } from './support.ts';
 
@@ -119,4 +122,60 @@ test('single-writer lock, pause and resume through a new engine', { timeout: 600
   assert.ok(resumed.turns[1].deadline > later, 'the day spent paused must not consume the deadline');
   assert.equal(resumed.status, 'completed', JSON.stringify(resumed));
   assert.equal(resumed.steps.length, 2);
+});
+
+test('a pre-operation format SQLite journal reopens using its original group and in-flight turn', async t => {
+  const directory = temp(t);
+  const child = spawnSync(process.execPath, [fileURLToPath(new URL('crash.ts', import.meta.url)), directory],
+    { timeout: 10000, encoding: 'utf8' });
+  assert.equal(child.status, 73, child.stderr);
+  const id = readFileSync(join(directory, 'id'), 'utf8');
+  const script = scripted(ctx => {
+    assert.equal(ctx.messages.filter(m => m.role === 'user').length, 1);
+    return reply('two');
+  });
+  const options = { ...script, directory, workflows: [sequence] };
+  const store = await acquire(options, id);
+  try {
+    // Fixture: the v1 document fields only, with the genuine SQLite conversation/task tables untouched.
+    await store.h.commit(async tx => {
+      const state = (await tx.doc(journal)).run!;
+      delete state.operations;
+      delete state.fingerprint;
+    }, bg);
+  } finally { await store.release(); }
+  const engine = new Workflows(options);
+  const before = await engine.status(id);
+  assert.equal(before.operations, undefined);
+  assert.equal(before.fingerprint, undefined);
+  // Digests from the 6869b83 producer, independent of the current group implementation.
+  assert.deepEqual(before.groups, [
+    'a890b1bb06755a3b1792bffa2e3154008dd2bb945bf178a508f2070accf515fb',
+    '66bb9901506584d46e0933703895382e4e4addb999e514aeaa5929e53113b7cd'
+  ]);
+  const result = await (await engine.resume(id)).done;
+  assert.equal(result.status, 'completed');
+  assert.deepEqual(result.groups, before.groups);
+  assert.deepEqual(result.turns, before.turns);
+  assert.deepEqual(result.operations?.map(op => op.inputHash), before.groups);
+  assert.equal(script.faux.state.callCount, 1);
+});
+
+test('state rejects linked owner and SQLite sidecar files without touching their targets', async t => {
+  const directory = temp(t);
+  const engine = new Workflows({ directory, ...scripted(reply('one'), reply('two')), workflows: [sequence] });
+  const state = await (await engine.start('pair', 'do A')).done;
+  assert.equal(state.status, 'completed');
+  const runDir = join(directory, state.id);
+  const target = join(directory, 'outside');
+  writeFileSync(target, 'untouched');
+  const journalLink = join(runDir, 'workflow.sqlite-wal');
+  symlinkSync(target, journalLink);
+  await assert.rejects(engine.status(state.id), /Symlink denied/);
+  unlinkSync(journalLink);
+  const owner = join(runDir, 'owner.lock');
+  unlinkSync(owner);
+  symlinkSync(target, owner);
+  await assert.rejects(engine.status(state.id), /Symlink denied/);
+  assert.equal(readFileSync(target, 'utf8'), 'untouched');
 });

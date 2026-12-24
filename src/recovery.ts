@@ -1,14 +1,13 @@
 import { BACKGROUND_CONTEXT as bg } from '@earendil-works/chord/context';
 import type { ConversationId, Harness, ToolRegistration } from '@earendil-works/pi-durable';
+import { timeout } from './data.ts';
 import { invoke, journal, snapshot } from './runtime.ts';
 import type { Decision, Recovery, Reply, Result, Task } from './types.ts';
 
 export function validateBudget(task: Task) {
   const policy = task.recovery;
   for (const ms of [task.timeoutMs, policy?.timeoutMs]) {
-    if (ms !== undefined && (!Number.isInteger(ms) || ms < 1 || ms > 86_400_000)) {
-      throw new Error('Invalid timeout');
-    }
+    if (ms !== undefined) timeout(ms);
   }
   if (!policy) return;
   if (!Number.isInteger(policy.maxRetries) || policy.maxRetries < 1 || policy.maxRetries > 3) {
@@ -24,7 +23,7 @@ function verified(task: Task, text: string) {
   catch { return false; }
 }
 
-function enforce(raw: string, task: Task, policy: Recovery, input: {
+function enforce(raw: string, task: Task, policy: Recovery, fixedSession: boolean, input: {
   runId: string; step: string; attempt: number
 }): Pick<Decision, 'action' | 'reason' | 'proof'> {
   const deny = (reason: string) => ({ action: 'block' as const, reason });
@@ -42,8 +41,9 @@ function enforce(raw: string, task: Task, policy: Recovery, input: {
       case 'skip':
         return task.optional === true ? { action: 'skip', reason } : deny('Cannot skip required step');
       case 'resume':
-      case 'retry':
         return { action: value.action, reason };
+      case 'retry':
+        return fixedSession ? deny('Cannot replace a persisted Agent conversation') : { action: value.action, reason };
       case 'block':
         return deny(reason || 'Coordinator declined recovery');
       default:
@@ -55,7 +55,7 @@ function enforce(raw: string, task: Task, policy: Recovery, input: {
 }
 
 async function decide(h: Harness, task: Task, policy: Recovery, attempt: number,
-  failed: Reply, prior: Map<string, Result>): Promise<Decision> {
+  failed: Reply, prior: Map<string, Result>, fixedSession: boolean): Promise<Decision> {
   const run = await snapshot(h);
   const step = task.id;
   const existing = run.decisions.find(d => d.step === step && d.attempt === attempt);
@@ -79,13 +79,13 @@ async function decide(h: Harness, task: Task, policy: Recovery, attempt: number,
         goal: run.goal.slice(0, 4000), step, attempt, optional: task.optional === true,
         prior: [...prior.values()].map(s => ({ id: s.id, status: s.status,
           summary: s.status === 'verified' ? s.text.slice(0, 200) : '' })),
-        remaining: policy.maxRetries - attempt + 1, failure: failed.error, summary
+        remaining: policy.maxRetries - attempt + 1, fixedSession, failure: failed.error, summary
       })
     });
     if (report.error) decision.reason = 'Decision failed: ' + report.error;
     else decision = {
       step, attempt, summary,
-      ...enforce(report.text, task, policy, { runId: run.id, step, attempt })
+      ...enforce(report.text, task, policy, fixedSession, { runId: run.id, step, attempt })
     };
   }
   await h.commit(async tx => { (await tx.doc(journal)).run!.decisions.push(decision); }, bg);
@@ -93,11 +93,11 @@ async function decide(h: Harness, task: Task, policy: Recovery, attempt: number,
 }
 
 export async function runTask(h: Harness, task: Task, prompt: string, tools: readonly ToolRegistration[],
-  prior: Map<string, Result>): Promise<Result> {
+  prior: Map<string, Result>, conversation?: ConversationId): Promise<Result> {
   const { id, recovery } = task;
   const block = (reason: string, text = ''): Result => ({ id, status: 'blocked', text, reason });
   if (task.effects !== undefined && task.effects !== 'read-only') return block('Unknown external effects');
-  let resume: ConversationId | undefined;
+  let resume = conversation;
   let content = prompt;
   for (let attempt = 1; ; attempt++) {
     const response = await invoke(h, {
@@ -107,7 +107,7 @@ export async function runTask(h: Harness, task: Task, prompt: string, tools: rea
     if (!response.error && verified(task, response.text)) return { id, status: 'verified', text: response.text };
     const error = response.error || 'verification failed';
     if (!recovery || attempt > recovery.maxRetries) return block(error, response.text);
-    const decision = await decide(h, task, recovery, attempt, { text: response.text, error }, prior);
+    const decision = await decide(h, task, recovery, attempt, { text: response.text, error }, prior, conversation !== undefined);
     switch (decision.action) {
       case 'block': return block(decision.reason, response.text);
       case 'skip': return { id, status: 'skipped', text: '', reason: decision.reason };
